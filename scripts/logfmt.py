@@ -54,6 +54,7 @@ __all__ = [
     "format_value",
     "request_id",
     "request_summary",
+    "resolve_color",
     "resolve_level",
 ]
 
@@ -128,6 +129,23 @@ _LEVEL_NAMES = {
     logging.WARNING: "WARN",
     logging.ERROR: "ERROR",
     logging.CRITICAL: "ERROR",
+}
+
+_ANSI_RESET = "\x1b[0m"
+_ANSI_GRAY = "\x1b[90m"
+_ANSI_CYAN = "\x1b[36m"
+_ANSI_GREEN = "\x1b[32m"
+_ANSI_YELLOW = "\x1b[33m"
+_ANSI_BOLD_RED = "\x1b[1;31m"
+_ANSI_MAGENTA = "\x1b[35m"
+_ANSI_RED = "\x1b[31m"
+_ANSI_BOLD = "\x1b[1m"
+
+_LEVEL_COLORS = {
+    "DEBUG": _ANSI_CYAN,
+    "INFO": _ANSI_GREEN,
+    "WARN": _ANSI_YELLOW,
+    "ERROR": _ANSI_BOLD_RED,
 }
 
 _ENV_LEVELS = {
@@ -257,7 +275,7 @@ def _name_alternation():
 _SECRET_TEXT = _name_alternation()
 
 _MESSAGE_LOGGER = "fusionn-muse"
-_state = {"service": SERVICE, "component": SERVICE, "level": logging.INFO, "configured": None}
+_state = {"service": SERVICE, "component": SERVICE, "level": logging.INFO, "color": False, "configured": None}
 
 # Redaction runs before quoting and before truncation, on every value, so a
 # credential cannot survive as a left-over fragment. Order matters: URL userinfo,
@@ -390,7 +408,19 @@ def _sanitized(fields):
     return accepted
 
 
-def format_line(level, event, msg, fields=None, component=None, service=None, moment=None):
+def _colorize(text, code, color):
+    if color and code:
+        return "%s%s%s" % (code, text, _ANSI_RESET)
+    return text
+
+
+def _format_kv(key, rendered_val, color, val_code=""):
+    if color:
+        return "%s%s=%s%s" % (_ANSI_GRAY, key, _ANSI_RESET, _colorize(rendered_val, val_code, True))
+    return "%s=%s" % (key, rendered_val)
+
+
+def format_line(level, event, msg, fields=None, component=None, service=None, moment=None, color=False):
     """Render one physical log line. Never returns an embedded newline.
 
     ``preview`` is DEBUG only. Invalid and reserved field names are dropped, a
@@ -412,11 +442,12 @@ def format_line(level, event, msg, fields=None, component=None, service=None, mo
             else:
                 accepted["preview"] = text
 
+    level_name = _LEVEL_NAMES.get(level, "INFO")
     parts = [
-        format_timestamp(moment),
-        _LEVEL_NAMES.get(level, "INFO"),
-        "component=" + format_value(component or _state["component"]),
-        "event=" + format_value(event),
+        _colorize(format_timestamp(moment), _ANSI_GRAY, color),
+        _colorize(level_name, _LEVEL_COLORS.get(level_name, ""), color),
+        _format_kv("component", format_value(component or _state["component"]), color, _ANSI_CYAN),
+        _format_kv("event", format_value(event), color, _ANSI_MAGENTA),
     ]
     for key, value in list(accepted.items()):
         if isinstance(value, str):
@@ -430,11 +461,12 @@ def format_line(level, event, msg, fields=None, component=None, service=None, mo
 
     for key in _CORRELATION:
         if accepted.get(key) is not None:
-            parts.append("%s=%s" % (key, format_value(accepted.pop(key))))
+            parts.append(_format_kv(key, format_value(accepted.pop(key)), color))
     for key in sorted(accepted):
         if accepted[key] is not None:
-            parts.append("%s=%s" % (key, _render_field(key, accepted[key])))
-    parts.append('msg="%s"' % _escape(_redact(msg)))
+            val_code = _ANSI_RED if key == "error" else ""
+            parts.append(_format_kv(key, _render_field(key, accepted[key]), color, val_code))
+    parts.append(_format_kv("msg", '"%s"' % _escape(_redact(msg)), color, _ANSI_BOLD))
     return " ".join(parts)
 
 
@@ -473,6 +505,26 @@ def request_summary(logger, route, method, status, incoming, duration_ms):
         logger.debug("request_completed", "Health check completed", **fields)
     else:
         logger.info("request_completed", "Request completed", **fields)
+
+
+def resolve_color(color=None, stream=None):
+    """Return (enabled, invalid_value) for LOG_COLOR, defaulting to False."""
+    if isinstance(color, bool):
+        return color, None
+    raw = os.environ.get("LOG_COLOR") if color is None else str(color)
+    if raw is None:
+        return False, None
+    name = raw.strip().lower()
+    if name in ("", "never", "false", "0", "off", "no"):
+        return False, None
+    if name in ("always", "true", "1", "on", "yes"):
+        return True, None
+    if name == "auto":
+        if os.environ.get("NO_COLOR"):
+            return False, None
+        target = sys.stderr if stream is None else stream
+        return bool(getattr(target, "isatty", None) and target.isatty()), None
+    return False, raw
 
 
 def resolve_level(level=None):
@@ -535,6 +587,10 @@ class _ThirdPartyNoiseFilter(logging.Filter):
 class _Formatter(logging.Formatter):
     """Renders records from any logger, including third-party ones."""
 
+    def __init__(self, color=False):
+        super().__init__()
+        self.color = bool(color)
+
     def _third_party_fields(self, record):
         """(event, msg, fields) for a record that carries no domain event.
 
@@ -569,7 +625,7 @@ class _Formatter(logging.Formatter):
         if event is None:
             event, msg, fields = self._third_party_fields(record)
             return format_line(
-                record.levelno, event, msg, fields, component=component, service=service, moment=moment
+                record.levelno, event, msg, fields, component=component, service=service, moment=moment, color=self.color
             )
 
         fields = dict(getattr(record, "fields", None) or {})
@@ -594,6 +650,7 @@ class _Formatter(logging.Formatter):
             component=component,
             service=service,
             moment=moment,
+            color=self.color,
         )
 
 
@@ -653,7 +710,7 @@ def _adopt_existing_loggers():
         logger.propagate = True
 
 
-def configure(service=SERVICE, component=None, level=None, stream=None):
+def configure(service=SERVICE, component=None, level=None, stream=None, color=None):
     """Install the unified formatter and return a component logger.
 
     Call this before third-party imports. Safe to call repeatedly: the previous
@@ -664,14 +721,16 @@ def configure(service=SERVICE, component=None, level=None, stream=None):
     stream = sys.stderr if stream is None else stream
     component = component or service
     resolved, invalid = resolve_level(level)
-    if _state["configured"] == (service, component, stream, resolved):
+    resolved_color, invalid_color = resolve_color(color, stream=stream)
+    if _state["configured"] == (service, component, stream, resolved, resolved_color):
         return Logger(component, service)
     _state["service"] = service
     _state["component"] = component
-    _state["configured"] = (service, component, stream, resolved)
+    _state["color"] = resolved_color
+    _state["configured"] = (service, component, stream, resolved, resolved_color)
 
     handler = logging.StreamHandler(stream)
-    handler.setFormatter(_Formatter())
+    handler.setFormatter(_Formatter(color=resolved_color))
     handler.setLevel(resolved)
     handler.addFilter(_ThirdPartyNoiseFilter())
     root = logging.getLogger()
@@ -694,6 +753,12 @@ def configure(service=SERVICE, component=None, level=None, stream=None):
             "config_invalid",
             "Invalid LOG_LEVEL, using INFO",
             log_level=invalid,
+        )
+    if invalid_color is not None:
+        logger.warn(
+            "config_invalid",
+            "Invalid LOG_COLOR, disabling colors",
+            log_color=invalid_color,
         )
     _, invalid_tz = _log_zone()
     if invalid_tz is not None:

@@ -287,7 +287,14 @@ type unifiedHeader struct {
 	fields []byte
 }
 
+// ansiSGRRe strips terminal SGR color sequences before unified-line parsing so
+// colored child logs keep the same structural interpretation as plain logs.
+var ansiSGRRe = regexp.MustCompile(`\x1b\[[0-9;]*m`)
+
 func parseUnifiedLine(line []byte) (unifiedHeader, bool) {
+	if bytes.Contains(line, []byte("\x1b[")) {
+		line = ansiSGRRe.ReplaceAll(line, nil)
+	}
 	match := unifiedLine.FindSubmatchIndex(line)
 	if match == nil {
 		return unifiedHeader{}, false

@@ -51,6 +51,7 @@ func captureLogOutput(t *testing.T, fn func()) []string {
 	t.Helper()
 	var buf bytes.Buffer
 	t.Setenv("LOG_LEVEL", "DEBUG")
+	t.Setenv("LOG_COLOR", "")
 	logger.Configure(logger.Config{Output: zapcore.AddSync(&buf)})
 	fn()
 	rendered := strings.TrimSuffix(buf.String(), "\n")
@@ -424,5 +425,50 @@ func TestScriptCaptureReportCountsWithoutReplaying(t *testing.T) {
 		if strings.Contains(line, "subtitle body") || strings.Contains(line, secret) {
 			t.Fatalf("report replays the child's raw text: %q", line)
 		}
+	}
+}
+
+func TestScriptCaptureStripsColorFromUnifiedLines(t *testing.T) {
+	frames := "  File \"a.py\", line 10, in run\n"
+	coloredSanitized := "\x1b[90m2026-07-01T14:20:09.456\x1b[0m \x1b[32mINFO\x1b[0m " +
+		"\x1b[90mcomponent=\x1b[0m\x1b[36mllm-subtrans\x1b[0m " +
+		"\x1b[90mevent=\x1b[0m\x1b[35msubtitle_sanitized\x1b[0m " +
+		"\x1b[90mmsg=\x1b[0m\x1b[1m\"sanitized\"\x1b[0m"
+	coloredFailure := "\x1b[90m2026-07-01T14:20:09.457\x1b[0m \x1b[1;31mERROR\x1b[0m " +
+		"\x1b[90mcomponent=\x1b[0m\x1b[36mllm-subtrans\x1b[0m " +
+		"\x1b[90mevent=\x1b[0m\x1b[35mtranslation_failed\x1b[0m " +
+		"\x1b[90merrno=\x1b[0m2 " +
+		"\x1b[90merror=\x1b[0m\x1b[31m\"ModuleNotFoundError\"\x1b[0m " +
+		"\x1b[90mmodule=\x1b[0mPySubtrans " +
+		"\x1b[90mstack=\x1b[0m" + strconv.Quote(frames) + " " +
+		"\x1b[90mstrerror=\x1b[0m" + strconv.Quote("No such file or directory") + " " +
+		"\x1b[90mmsg=\x1b[0m\x1b[1m\"Subtitle translation failed\"\x1b[0m"
+	coloredVerdict := "\x1b[90m2026-07-01T14:20:09.458\x1b[0m \x1b[1;31mERROR\x1b[0m " +
+		"\x1b[90mcomponent=\x1b[0m\x1b[36mllm-subtrans\x1b[0m " +
+		"\x1b[90mevent=\x1b[0m\x1b[35mscript_failure_detected\x1b[0m " +
+		"\x1b[90mmsg=\x1b[0m\x1b[1m\"failed\"\x1b[0m"
+
+	capture := captureText(strings.Join([]string{coloredSanitized, coloredFailure, coloredVerdict, ""}, "\n"))
+	if !capture.sanitized {
+		t.Fatal("sanitized = false, want colored subtitle_sanitized detected")
+	}
+	if !capture.verdict() {
+		t.Fatal("verdict = false, want colored script_failure_detected detected")
+	}
+	if capture.rawLines != 0 {
+		t.Fatalf("rawLines = %d, want 0 for colored unified lines", capture.rawLines)
+	}
+	diagnostics := capture.safeDiagnostics()
+	if diagnostics.ErrorType != "ModuleNotFoundError" {
+		t.Fatalf("error type = %q, want ModuleNotFoundError", diagnostics.ErrorType)
+	}
+	if diagnostics.Module != "PySubtrans" {
+		t.Fatalf("module = %q, want PySubtrans", diagnostics.Module)
+	}
+	if diagnostics.Errno != 2 || diagnostics.Strerror != "No such file or directory" {
+		t.Fatalf("errno/strerror = %d/%q", diagnostics.Errno, diagnostics.Strerror)
+	}
+	if diagnostics.Frames != frames {
+		t.Fatalf("frames = %q, want %q", diagnostics.Frames, frames)
 	}
 }

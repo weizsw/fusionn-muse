@@ -13,7 +13,7 @@ import tempfile
 # handler first. Logs go to stderr; stdout stays the machine-readable result.
 import logfmt
 
-log = logfmt.configure(service="fusionn-muse", component="llm-subtrans")
+log = logfmt.configure(service="fusionn-muse", component="llm-subtrans", color=False)
 
 # The previous release configured basicConfig(level=INFO) with
 # "%(levelname)s: %(message)s" on stderr, and the caller reports a failed

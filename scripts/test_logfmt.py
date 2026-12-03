@@ -6,6 +6,7 @@ import io
 import logging
 import os
 import pathlib
+import re
 import unittest
 import warnings
 from unittest import mock
@@ -782,6 +783,143 @@ class ConfigureTest(unittest.TestCase):
                 for item in expected:
                     self.assertIn(item, output)
                 self.assertNotIn("No module named", output, "the message itself is not emitted")
+
+
+class ColorTest(unittest.TestCase):
+    _ANSI_SGR = re.compile(r"\x1b\[[0-9;]*m")
+
+    def setUp(self):
+        self.root = logging.getLogger()
+        self.original_handlers = list(self.root.handlers)
+        self.original_level = self.root.level
+
+    def tearDown(self):
+        self.root.handlers[:] = self.original_handlers
+        self.root.setLevel(self.original_level)
+
+    def test_resolve_color_values(self):
+        buf = io.StringIO()
+        for value in ("", "   ", "never", "FALSE", "0", "off", "no"):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {"LOG_COLOR": value}, clear=True):
+                self.assertEqual(logfmt.resolve_color(stream=buf), (False, None))
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(logfmt.resolve_color(stream=buf), (False, None))
+        for value in ("always", "ALWAYS", " true ", "1", "on", "yes"):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {"LOG_COLOR": value, "NO_COLOR": "1"}, clear=True):
+                self.assertEqual(logfmt.resolve_color(stream=buf), (True, None))
+        self.assertEqual(logfmt.resolve_color(True, stream=buf), (True, None))
+        self.assertEqual(logfmt.resolve_color(False, stream=buf), (False, None))
+        with mock.patch.dict(os.environ, {"LOG_COLOR": "rainbow"}, clear=True):
+            self.assertEqual(logfmt.resolve_color(stream=buf), (False, "rainbow"))
+
+    def test_resolve_color_auto_respects_tty_and_no_color(self):
+        tty = mock.Mock()
+        tty.isatty.return_value = True
+        non_tty = io.StringIO()
+        with mock.patch.dict(os.environ, {"LOG_COLOR": "auto"}, clear=True):
+            self.assertEqual(logfmt.resolve_color(stream=tty), (True, None))
+            self.assertEqual(logfmt.resolve_color(stream=non_tty), (False, None))
+        with mock.patch.dict(os.environ, {"LOG_COLOR": "auto", "NO_COLOR": ""}, clear=True):
+            self.assertEqual(logfmt.resolve_color(stream=tty), (True, None))
+        with mock.patch.dict(os.environ, {"LOG_COLOR": "auto", "NO_COLOR": "1"}, clear=True):
+            self.assertEqual(logfmt.resolve_color(stream=tty), (False, None))
+
+    def test_format_line_color_exact_sgr_and_strip_invariant(self):
+        fields = {
+            "job_id": "abc",
+            "stage": "translation",
+            "retry": 1,
+            "error": "provider timeout",
+        }
+        colored = fixed_line(
+            level=logging.WARNING,
+            component="translator",
+            event="translation_retry",
+            msg="Translation will retry",
+            fields=fields,
+            color=True,
+        )
+        expected = (
+            "\x1b[90m2026-07-01T14:20:03.456\x1b[0m "
+            "\x1b[33mWARN\x1b[0m "
+            "\x1b[90mcomponent=\x1b[0m\x1b[36mtranslator\x1b[0m "
+            "\x1b[90mevent=\x1b[0m\x1b[35mtranslation_retry\x1b[0m "
+            "\x1b[90mjob_id=\x1b[0mabc "
+            "\x1b[90mstage=\x1b[0mtranslation "
+            '\x1b[90merror=\x1b[0m\x1b[31m"provider timeout"\x1b[0m '
+            "\x1b[90mretry=\x1b[0m1 "
+            '\x1b[90mmsg=\x1b[0m\x1b[1m"Translation will retry"\x1b[0m'
+        )
+        self.assertEqual(colored, expected)
+        plain = fixed_line(
+            level=logging.WARNING,
+            component="translator",
+            event="translation_retry",
+            msg="Translation will retry",
+            fields=fields,
+        )
+        self.assertEqual(self._ANSI_SGR.sub("", colored), plain)
+
+    def test_format_line_all_levels_and_escaping_invariant(self):
+        for lvl, expected_span in (
+            (logging.DEBUG, "\x1b[36mDEBUG\x1b[0m"),
+            (logging.INFO, "\x1b[32mINFO\x1b[0m"),
+            (logging.WARNING, "\x1b[33mWARN\x1b[0m"),
+            (logging.ERROR, "\x1b[1;31mERROR\x1b[0m"),
+            (logging.CRITICAL, "\x1b[1;31mERROR\x1b[0m"),
+        ):
+            with self.subTest(level=lvl):
+                colored = fixed_line(
+                    level=lvl,
+                    component="c",
+                    event="e",
+                    msg="line1\nline2",
+                    fields={"error": "boom\nnext", "api_key": "sk-secret123456"},
+                    color=True,
+                )
+                self.assertIn(" " + expected_span + " ", colored)
+                self.assertNotIn("\n", colored)
+                plain = fixed_line(
+                    level=lvl,
+                    component="c",
+                    event="e",
+                    msg="line1\nline2",
+                    fields={"error": "boom\nnext", "api_key": "sk-secret123456"},
+                )
+                self.assertEqual(self._ANSI_SGR.sub("", colored), plain)
+
+    def test_configure_reconfigures_when_log_color_changes_and_warns_on_invalid(self):
+        stream = io.StringIO()
+        with mock.patch.dict(os.environ, {"LOG_COLOR": "never"}, clear=True):
+            logger = logfmt.configure(service="fusionn-muse", component="worker", stream=stream)
+            logger.info("first", "First")
+        self.assertNotIn("\x1b[", stream.getvalue())
+
+        with mock.patch.dict(os.environ, {"LOG_COLOR": "always"}, clear=True):
+            logger = logfmt.configure(service="fusionn-muse", component="worker", stream=stream)
+            logger.info("second", "Second")
+        self.assertIn("\x1b[32mINFO\x1b[0m", stream.getvalue().splitlines()[-1])
+
+        with mock.patch.dict(os.environ, {"LOG_COLOR": "never"}, clear=True):
+            logger = logfmt.configure(service="fusionn-muse", component="worker", stream=stream)
+            logger.info("third", "Third")
+        self.assertNotIn("\x1b[", stream.getvalue().splitlines()[-1])
+
+        bad_stream = io.StringIO()
+        with mock.patch.dict(os.environ, {"LOG_COLOR": "banana"}, clear=True):
+            logfmt.configure(service="fusionn-muse", component="worker", stream=bad_stream)
+        output = bad_stream.getvalue()
+        self.assertNotIn("\x1b[", output)
+        self.assertIn(
+            'WARN component=worker event=config_invalid log_color=banana msg="Invalid LOG_COLOR, disabling colors"',
+            output,
+        )
+
+        override_stream = io.StringIO()
+        with mock.patch.dict(os.environ, {"LOG_COLOR": "always"}, clear=True):
+            logger = logfmt.configure(service="fusionn-muse", component="worker", stream=override_stream, color=False)
+            logger.info("plain", "Plain")
+        self.assertNotIn("\x1b[", override_stream.getvalue())
 
 
 if __name__ == "__main__":

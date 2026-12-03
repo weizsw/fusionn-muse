@@ -21,10 +21,15 @@ type lineCore struct {
 	out     zapcore.WriteSyncer
 	with    []zapcore.Field
 	zone    *time.Location // time zone of the timestamp; see logZone
+	color   bool
 }
 
 func newLineCore(service string, lvl zapcore.LevelEnabler, out zapcore.WriteSyncer, zone *time.Location) *lineCore {
-	return &lineCore{service: service, lvl: lvl, out: zapcore.Lock(out), zone: zone}
+	return newLineCoreWithColor(service, lvl, out, zone, false)
+}
+
+func newLineCoreWithColor(service string, lvl zapcore.LevelEnabler, out zapcore.WriteSyncer, zone *time.Location, color bool) *lineCore {
+	return &lineCore{service: service, lvl: lvl, out: zapcore.Lock(out), zone: zone, color: color}
 }
 
 func (c *lineCore) Enabled(l zapcore.Level) bool { return c.lvl.Enabled(l) }
@@ -33,7 +38,7 @@ func (c *lineCore) With(fs []zapcore.Field) zapcore.Core {
 	merged := make([]zapcore.Field, 0, len(c.with)+len(fs))
 	merged = append(merged, c.with...)
 	merged = append(merged, fs...)
-	return &lineCore{service: c.service, lvl: c.lvl, out: c.out, with: merged, zone: c.zone}
+	return &lineCore{service: c.service, lvl: c.lvl, out: c.out, with: merged, zone: c.zone, color: c.color}
 }
 
 func (c *lineCore) Check(e zapcore.Entry, ce *zapcore.CheckedEntry) *zapcore.CheckedEntry {
@@ -49,7 +54,7 @@ func (c *lineCore) Write(e zapcore.Entry, fs []zapcore.Field) error {
 		// dropping it. An explicit stack field always wins.
 		fs = append(fs, zap.String("stack", e.Stack))
 	}
-	_, err := c.out.Write([]byte(renderLine(e.Time.In(c.zone), e.Level, c.service, c.with, fs, e.Message) + "\n"))
+	_, err := c.out.Write([]byte(renderLineWithColor(e.Time.In(c.zone), e.Level, c.service, c.with, fs, e.Message, c.color) + "\n"))
 	return err
 }
 

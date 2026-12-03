@@ -66,8 +66,14 @@ type kv struct {
 // identity comes from the collection entry. It is still a reserved key, so
 // caller input can never re-render it.
 //
-// It is the single render path for all output; golden tests call it directly.
+// It is the single render path for all plain output; golden tests call it directly.
 func renderLine(now time.Time, lvl Level, _ string, with, call []zapcore.Field, msg string) string {
+	return renderLineWithColor(now, lvl, "", with, call, msg, false)
+}
+
+// renderLineWithColor renders one event, optionally applying ANSI SGR colors
+// when color is true. Stripping ANSI sequences equals renderLine byte-for-byte.
+func renderLineWithColor(now time.Time, lvl Level, _ string, with, call []zapcore.Field, msg string, color bool) string {
 	loc := now.Location()
 	component := "app"
 	event := "log_message"
@@ -193,19 +199,18 @@ func renderLine(now time.Time, lvl Level, _ string, with, call []zapcore.Field, 
 
 	var b strings.Builder
 	b.Grow(160)
-	b.WriteString(now.Format(timeLayout))
+	writeSpan(&b, color, ansiGray, now.Format(timeLayout))
 	b.WriteByte(' ')
-	b.WriteString(displayLevel(lvl))
-	b.WriteString(" component=")
-	b.WriteString(renderString(Redact(component)))
-	b.WriteString(" event=")
-	b.WriteString(renderString(Redact(event)))
+	lvlStr := displayLevel(lvl)
+	writeSpan(&b, color, levelColor(lvlStr), lvlStr)
+	b.WriteByte(' ')
+	writeKV(&b, color, "component", renderString(Redact(component)), ansiCyan)
+	b.WriteByte(' ')
+	writeKV(&b, color, "event", renderString(Redact(event)), ansiMagenta)
 	writeCorr := func(key, val string) {
 		if val != "" {
 			b.WriteByte(' ')
-			b.WriteString(key)
-			b.WriteByte('=')
-			b.WriteString(renderString(Redact(val)))
+			writeKV(&b, color, key, renderString(Redact(val)), "")
 		}
 	}
 	writeCorr("job_id", corr.jobID)
@@ -217,22 +222,50 @@ func renderLine(now time.Time, lvl Level, _ string, with, call []zapcore.Field, 
 		writeCorr(pk, positional[pk])
 	}
 	for _, f := range extras {
-		b.WriteByte(' ')
-		b.WriteString(f.key)
-		b.WriteByte('=')
+		var val string
 		if s, ok := f.val.(string); ok {
 			if forceQuoteKeys[f.key] {
-				b.WriteString(strconv.Quote(Redact(s)))
+				val = strconv.Quote(Redact(s))
 			} else {
-				b.WriteString(renderString(Redact(s)))
+				val = renderString(Redact(s))
 			}
 		} else {
-			b.WriteString(renderValue(f.val))
+			val = renderValue(f.val)
 		}
+		valCode := ""
+		if f.key == "error" {
+			valCode = ansiRed
+		}
+		b.WriteByte(' ')
+		writeKV(&b, color, f.key, val, valCode)
 	}
-	b.WriteString(" msg=")
-	b.WriteString(strconv.Quote(Redact(msg)))
+	b.WriteByte(' ')
+	writeKV(&b, color, "msg", strconv.Quote(Redact(msg)), ansiBold)
 	return b.String()
+}
+
+func writeSpan(b *strings.Builder, color bool, code, text string) {
+	if color && code != "" {
+		b.WriteString(code)
+		b.WriteString(text)
+		b.WriteString(ansiReset)
+		return
+	}
+	b.WriteString(text)
+}
+
+func writeKV(b *strings.Builder, color bool, key, val, valCode string) {
+	if color {
+		b.WriteString(ansiGray)
+		b.WriteString(key)
+		b.WriteByte('=')
+		b.WriteString(ansiReset)
+		writeSpan(b, true, valCode, val)
+		return
+	}
+	b.WriteString(key)
+	b.WriteByte('=')
+	b.WriteString(val)
 }
 
 // displayLevel maps zap levels onto the four unified words. DPanic, Panic

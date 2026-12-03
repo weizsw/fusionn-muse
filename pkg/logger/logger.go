@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"sync"
@@ -44,6 +45,8 @@ type Config struct {
 	Service string
 	// Output defaults to os.Stdout. Buffers need no Sync.
 	Output zapcore.WriteSyncer
+	// Color optionally overrides LOG_COLOR when non-nil.
+	Color *bool
 	// The level comes from LOG_LEVEL (default INFO), and SetConfigLevel can
 	// override it at run time; it is not part of Config.
 }
@@ -79,8 +82,10 @@ func Configure(cfg Config) {
 	if service == "" {
 		service = serviceName
 	}
+	var rawOut io.Writer = cfg.Output
 	out := cfg.Output
 	if out == nil {
+		rawOut = os.Stdout
 		out = zapcore.AddSync(os.Stdout)
 	}
 
@@ -96,11 +101,22 @@ func Configure(cfg Config) {
 	levelMu.Unlock()
 
 	zone, invalidTZ := logZone(os.Getenv("TZ"))
-	Log = zap.New(newLineCore(service, level, out, zone)).Sugar()
+	var color bool
+	var invalidColor string
+	if cfg.Color != nil {
+		color = *cfg.Color
+	} else {
+		color, invalidColor = resolveColor(rawOut)
+	}
+	Log = zap.New(newLineCoreWithColor(service, level, out, zone, color)).Sugar()
 
 	if raw != "" && !valid {
 		Component("logger").Warn(context.Background(), "config_invalid",
 			"Invalid LOG_LEVEL, using INFO", zap.String("log_level", raw))
+	}
+	if invalidColor != "" {
+		Component("logger").Warn(context.Background(), "config_invalid",
+			"Invalid LOG_COLOR, disabling colors", zap.String("log_color", invalidColor))
 	}
 	if invalidTZ != "" {
 		Component("logger").Warn(context.Background(), "config_invalid",
@@ -168,7 +184,8 @@ func Sync() {
 
 func init() {
 	zone, _ := logZone(os.Getenv("TZ"))
-	Log = zap.New(newLineCore(serviceName, level, zapcore.AddSync(os.Stdout), zone)).Sugar()
+	color, _ := resolveColor(os.Stdout)
+	Log = zap.New(newLineCoreWithColor(serviceName, level, zapcore.AddSync(os.Stdout), zone, color)).Sugar()
 }
 
 // Logger emits structured events for one stable module name. It is cheap to

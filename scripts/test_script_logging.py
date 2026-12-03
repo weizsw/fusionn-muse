@@ -44,10 +44,12 @@ class RapidOCR:
 """
 
 
-def run(script, argv, path_extra=None):
+def run(script, argv, path_extra=None, env_extra=None):
     environment = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
     if path_extra:
         environment["PYTHONPATH"] = path_extra
+    if env_extra:
+        environment.update(env_extra)
     return subprocess.run(
         [sys.executable, "-B", str(SCRIPTS / script), *argv],
         capture_output=True,
@@ -119,6 +121,26 @@ class OwnScriptLoggingTest(unittest.TestCase):
 
         self.assertNotIn("TEST_ONLY_SECRET_VALUE", result.stderr)
         self.assertNotIn("TEST_ONLY_SECRET_VALUE", result.stdout)
+
+    def test_llm_subtrans_keeps_plain_stderr_even_with_log_color_always(self):
+        result = run(
+            "llm_subtrans_translate.py",
+            [
+                "--input", "/nonexistent.srt",
+                "--output", "/tmp/never-written.srt",
+                "--target", "Simplified Chinese",
+                "--api-key", "TEST_ONLY_KEY",
+                "--base-url", "http://example.invalid",
+                "--model", "test-model",
+            ],
+            env_extra={"LOG_COLOR": "always"},
+        )
+
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn("\x1b[", result.stderr)
+        self.assert_unified_stderr(result)
+        self.assertIn("event=translation_failed", result.stderr)
+        self.assertIn("event=script_failure_detected", result.stderr)
 
 
 if __name__ == "__main__":
