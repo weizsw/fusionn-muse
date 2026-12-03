@@ -44,6 +44,14 @@ _Avoid_: Manual retry, Retranscription
 A request to enqueue a Media item already owned by an existing Job. It always resolves to that Job and never creates another Job.
 _Avoid_: Manual retry, new Job
 
+**Upgrade**:
+A new Media item with a Video code whose output name matches outputs of an earlier non-active Job, or historical outputs that no Job owns, and that is accepted as a better version of the same media. It creates a new Job that takes over those outputs and reuses the earlier translated subtitle or Transcription instead of repeating that work. Quality is not compared; the operator only submits better versions.
+_Avoid_: Duplicate submission, Retranslation, 洗版 in code
+
+**Superseded Job**:
+An earlier Job whose outputs an Upgrade took over. It keeps its history, no longer owns any output, and accepts no further Attempts.
+_Avoid_: Failed Job, deleted Job
+
 **Translation retry**:
 An automatic Attempt that resumes at translation using the Job's persisted Transcription.
 _Avoid_: Retranscription, Manual retry
@@ -61,7 +69,7 @@ A manually requested Attempt for an interrupted Job execution, starting at its f
 _Avoid_: Manual retry, automatic retry
 
 **Artifact claim**:
-A Job's recorded ownership of an output path, retained across Attempts. It prevents another Media item's Job from reusing or replacing that output; it does not prove that a stage completed or that the output exists.
+A Job's recorded ownership of an output path, retained across Attempts. It prevents another Media item's Job from reusing or replacing that output, except when an Upgrade takes it over; it does not prove that a stage completed or that the output exists.
 _Avoid_: Stage checkpoint
 
 **Stage checkpoint**:

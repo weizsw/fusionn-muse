@@ -68,6 +68,13 @@ const (
 
 const TranscriptionGenerated = "generated"
 
+// Reuse kinds record what an Upgrade reused instead of repeating that work.
+// They are persisted immediately so a restart never re-derives the decision.
+const (
+	ReuseTranslatedSubtitle = "translated_subtitle"
+	ReuseTranscription      = "transcription"
+)
+
 // Attempt records one execution of a durable Job.
 
 type Attempt struct {
@@ -119,6 +126,15 @@ type Job struct {
 	FailureStage        Stage  `json:"failure_stage,omitempty"`
 	TranscriptionSource string `json:"transcription_source,omitempty"`
 
+	// Upgrade relationships. A Superseded Job keeps UpgradedFrom empty and
+	// records the newer Job in SupersededBy; the Upgrade records the earlier
+	// Job IDs in UpgradedFrom together with their ContentSignatures.
+	IsUpgrade         bool     `json:"is_upgrade"`
+	UpgradedFrom      []string `json:"upgraded_from,omitempty"`
+	SupersededBy      string   `json:"superseded_by,omitempty"`
+	EarlierSignatures []string `json:"-"`
+	Reuse             string   `json:"reuse,omitempty"`
+
 	AttemptID               int64         `json:"attempt_id,omitempty"`
 	AttemptKind             AttemptKind   `json:"attempt_kind,omitempty"`
 	StartStage              Stage         `json:"start_stage,omitempty"`
@@ -133,6 +149,22 @@ type Job struct {
 	progress  func(context.Context, *Job, Stage, bool) error
 	settings  func(context.Context, int64, string) error
 	artifacts func(context.Context, *Job, []string) error
+	reuseFunc func(context.Context, *Job, string) error
+	claims    func(context.Context, string) ([]string, error)
+}
+
+// RecordReuse persists what an Upgrade reused instead of repeating that work,
+// together with the paths it adopted. It is one standalone write: it never
+// touches a stage or checkpoint, and a crash right after it leaves both the kind
+// and the adopted path durable, so no later Attempt has to guess them.
+func (j *Job) RecordReuse(ctx context.Context, kind string) error {
+	if j.reuseFunc != nil {
+		if err := j.reuseFunc(ctx, j, kind); err != nil {
+			return err
+		}
+	}
+	j.Reuse = kind
+	return nil
 }
 
 // JobDetail combines a Job with its Attempt history.
@@ -241,3 +273,7 @@ func (e *ConflictError) Error() string {
 // Unwrap exposes ErrDuplicateMedia for errors.Is.
 
 func (e *ConflictError) Unwrap() error { return ErrDuplicateMedia }
+
+// FileSignature returns the sampled content signature of a file, or "" when it
+// cannot be read. Delivery compares a found media file with a recorded one.
+func FileSignature(path string) string { return fileSignature(path) }

@@ -3,6 +3,7 @@ package queue
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -17,7 +18,30 @@ const jobColumns = `id, media_id, content_signature, source_key, source_path, fi
 	status, error, retries, created_at, updated_at, started_at, completed_at,
 	is_light, subtitle_detection_reason, sidecar_subtitle_path, staging_path,
 	processing_path, subtitle_path, translated_path, checkpoint, failure_stage,
-	transcription_source`
+	transcription_source, is_upgrade, upgraded_from, superseded_by, earlier_signatures, reuse`
+
+// encodeList stores a Job's link list as JSON text; an empty list stores nothing.
+func encodeList(values []string) string {
+	if len(values) == 0 {
+		return ""
+	}
+	encoded, err := json.Marshal(values)
+	if err != nil {
+		return ""
+	}
+	return string(encoded)
+}
+
+func decodeList(value string) []string {
+	if value == "" {
+		return nil
+	}
+	var values []string
+	if err := json.Unmarshal([]byte(value), &values); err != nil {
+		return nil
+	}
+	return values
+}
 
 var (
 	ErrDuplicateMedia = errors.New("duplicate media")
@@ -70,7 +94,7 @@ func openStore(path string) (*store, error) {
 }
 
 func (s *store) migrate() error {
-	const currentSchemaVersion = 5
+	const currentSchemaVersion = 6
 	var version int
 	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		return fmt.Errorf("read state database version: %w", err)
@@ -104,7 +128,12 @@ CREATE TABLE IF NOT EXISTS jobs (
 	translated_path TEXT NOT NULL DEFAULT '',
 	checkpoint TEXT NOT NULL DEFAULT '',
 	failure_stage TEXT NOT NULL DEFAULT '',
-	transcription_source TEXT NOT NULL DEFAULT ''
+	transcription_source TEXT NOT NULL DEFAULT '',
+	is_upgrade INTEGER NOT NULL DEFAULT 0,
+	upgraded_from TEXT NOT NULL DEFAULT '',
+	superseded_by TEXT NOT NULL DEFAULT '',
+	earlier_signatures TEXT NOT NULL DEFAULT '',
+	reuse TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS attempts (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -143,6 +172,11 @@ CREATE INDEX IF NOT EXISTS attempts_pending_order ON attempts(status, id);
 		`ALTER TABLE jobs ADD COLUMN content_signature TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE jobs ADD COLUMN source_key TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE attempts ADD COLUMN request_meta TEXT NOT NULL DEFAULT '{}'`,
+		`ALTER TABLE jobs ADD COLUMN is_upgrade INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE jobs ADD COLUMN upgraded_from TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE jobs ADD COLUMN superseded_by TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE jobs ADD COLUMN earlier_signatures TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE jobs ADD COLUMN reuse TEXT NOT NULL DEFAULT ''`,
 	} {
 		if _, err := tx.Exec(statement); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column name") {
 			return fmt.Errorf("migrate state database: %w", err)
@@ -167,7 +201,7 @@ INSERT INTO artifact_claims(path, job_id)
 	ON CONFLICT(path) DO UPDATE SET conflicted=CASE
 		WHEN artifact_claims.job_id<>excluded.job_id THEN 1 ELSE artifact_claims.conflicted END;
 CREATE INDEX IF NOT EXISTS submission_runs_job ON submission_runs(job_id,submission_id);
-PRAGMA user_version = 5;`); err != nil {
+PRAGMA user_version = 6;`); err != nil {
 		return fmt.Errorf("migrate state database: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -251,12 +285,12 @@ func (s *store) insertJobTx(tx *sql.Tx, job *Job, attemptStatus AttemptStatus) e
 		job.Status = StatusProcessing
 		job.StartedAt = now
 	}
-	_, err := tx.Exec(`INSERT INTO jobs (`+jobColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+	_, err := tx.Exec(`INSERT INTO jobs (`+jobColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		job.ID, job.MediaID, job.ContentSignature, job.SourceKey, job.SourcePath, job.FileName, job.TorrentName, job.Category,
 		job.Status, job.Error, 0, unixNano(job.CreatedAt), unixNano(job.UpdatedAt), unixNano(job.StartedAt), 0,
 		boolInt(job.IsLight), job.SubtitleDetectionReason, job.SidecarSubtitlePath, job.StagingPath,
 		job.ProcessingPath, job.SubtitlePath, job.TranslatedPath, job.Checkpoint, job.FailureStage,
-		job.TranscriptionSource)
+		job.TranscriptionSource, 0, "", "", "", "")
 	if err != nil {
 		if existing, getErr := queryJobByMediaID(tx, job.MediaID); getErr == nil {
 			return &ConflictError{JobID: existing.ID, Status: existing.Status}
@@ -685,6 +719,9 @@ func (s *store) createAction(jobID string, kind AttemptKind, settings, replaceme
 	if err != nil {
 		return nil, err
 	}
+	if job.SupersededBy != "" {
+		return nil, fmt.Errorf("%w: job %s was superseded by %s", ErrInvalidAction, jobID, job.SupersededBy)
+	}
 
 	var active Attempt
 	var activeCache int
@@ -839,12 +876,13 @@ func setAttempt(job *Job, attempt Attempt) {
 func scanJob(row interface{ Scan(...any) error }) (*Job, error) {
 	var job Job
 	var created, updated, started, completed int64
-	var light int
+	var light, upgrade int
+	var upgradedFrom, earlierSignatures string
 	err := row.Scan(&job.ID, &job.MediaID, &job.ContentSignature, &job.SourceKey, &job.SourcePath, &job.FileName, &job.TorrentName, &job.Category,
 		&job.Status, &job.Error, &job.Retries, &created, &updated, &started, &completed,
 		&light, &job.SubtitleDetectionReason, &job.SidecarSubtitlePath, &job.StagingPath,
 		&job.ProcessingPath, &job.SubtitlePath, &job.TranslatedPath, &job.Checkpoint, &job.FailureStage,
-		&job.TranscriptionSource)
+		&job.TranscriptionSource, &upgrade, &upgradedFrom, &job.SupersededBy, &earlierSignatures, &job.Reuse)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -852,6 +890,9 @@ func scanJob(row interface{ Scan(...any) error }) (*Job, error) {
 		return nil, err
 	}
 	job.IsLight = light != 0
+	job.IsUpgrade = upgrade != 0
+	job.UpgradedFrom = decodeList(upgradedFrom)
+	job.EarlierSignatures = decodeList(earlierSignatures)
 	job.CreatedAt = fromUnixNano(created)
 	job.UpdatedAt = fromUnixNano(updated)
 	job.StartedAt = fromUnixNano(started)

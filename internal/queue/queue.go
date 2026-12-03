@@ -580,6 +580,10 @@ func (q *Queue) processStagedAttempt(job *Job) {
 	job.artifacts = func(ctx context.Context, job *Job, paths []string) error {
 		return q.persist(ctx, job.ID, "claim artifacts", func() error { return q.store.claimArtifacts(ctx, job, paths) })
 	}
+	job.reuseFunc = func(ctx context.Context, held *Job, kind string) error {
+		return q.store.saveReuse(ctx, held, kind)
+	}
+	job.claims = q.store.claimedPaths
 	// The persisted attempt ID is the execution identity; the retry ordinal stays
 	// attached because the host-asr request carries it as its existing attempt
 	// field.
@@ -688,6 +692,10 @@ func (q *Queue) processAttempt(job *Job) {
 		job.artifacts = func(ctx context.Context, job *Job, paths []string) error {
 			return q.persist(ctx, job.ID, "claim artifacts", func() error { return q.store.claimArtifacts(ctx, job, paths) })
 		}
+		job.reuseFunc = func(ctx context.Context, held *Job, kind string) error {
+			return q.store.saveReuse(ctx, held, kind)
+		}
+		job.claims = q.store.claimedPaths
 		ctx := logger.WithAttempt(
 			logger.WithAttemptID(logger.WithJobID(q.ctx, job.ID), job.AttemptID), job.Retries+1)
 		log := logger.Component("queue")

@@ -134,7 +134,7 @@ func (q *Queue) GetTaskDetail(ctx context.Context, kind, id, cursor string, limi
 	}
 	if kind == "job" {
 		_, hasPlanner := q.processor.(outputPlanner)
-		detail.CanChangeOutputName = hasPlanner && (detail.Status == "failed" || detail.Status == "interrupted") && detail.Job.Status != StatusCompleted && canRenameJob(detail.Job)
+		detail.CanChangeOutputName = hasPlanner && detail.Job.SupersededBy == "" && (detail.Status == "failed" || detail.Status == "interrupted") && detail.Job.Status != StatusCompleted && canRenameJob(detail.Job)
 		q.attachPersistenceError(detail.Job)
 		detail.PersistenceError = detail.Job.PersistenceError
 	}
@@ -142,6 +142,10 @@ func (q *Queue) GetTaskDetail(ctx context.Context, kind, id, cursor string, limi
 }
 
 func jobTaskActions(job *Job) []string {
+	// A Superseded Job keeps its history but accepts no further Attempts.
+	if job.SupersededBy != "" {
+		return []string{}
+	}
 	if job.AttemptStatus == AttemptPending || job.AttemptStatus == AttemptProcessing {
 		return []string{}
 	}

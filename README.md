@@ -283,6 +283,30 @@ HTTP 202 reports admission results, not completed processing:
 
 Detail returns `allowed_actions`, `can_change_output_name`, `history`, and optional `next_history_cursor`. Use `history_cursor` to continue; default history limit is 50, maximum 200. Job history combines its Attempts and linked Preparation runs, including each run's immutable input and non-secret snapshot. Action history records requested configuration selection and any output-name change. Database read failures return 503, not empty lists, zero statistics or fake 404s.
 
+### Upgrade and Superseded Jobs
+
+Submitting a new Media item whose cleaned output name contains a **Video code** takes over outputs an earlier non-active Job (or an unowned historical file) already owns. The new Job becomes an **Upgrade**; each earlier Job becomes a **Superseded Job**, keeps its history and status, and accepts no further Attempts. See [ADR 0007](docs/adr/0007-upgrade-takes-over-earlier-outputs-by-video-code.md).
+
+```json
+{
+  "id": "job-id",
+  "is_upgrade": true,
+  "upgraded_from": ["earlier-job-id"],
+  "reuse": "translated_subtitle",
+  "allowed_actions": []
+}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `is_upgrade` | This Job took over earlier outputs. `true` also when only unowned files were adopted. |
+| `upgraded_from` | IDs of the earlier Jobs whose outputs this Job took over. Omitted when there are none. |
+| `superseded_by` | On an earlier Job: the ID of the Upgrade that took its outputs over. Omitted otherwise. |
+| `reuse` | What the Upgrade reused instead of repeating the work: `translated_subtitle`, `transcription`, or the processor's `full_processing`. Omitted until decided. |
+
+A Superseded Job reports empty `allowed_actions` and `can_change_output_name: false`. Every single and bulk action (`retry`, `resume`, `retranslate`, `output_name`) rejects it with **409**. Read its history normally; use the Upgrade's Job ID for any recovery. Resubmitting a Superseded Job's *content* remains a Duplicate submission of that Job and never replaces the Upgrade. A conflict still fails with **409** when the name has no Video code, or when any owner has an Attempt that is queued or processing.
+
+
 ### Explicit recovery actions
 
 ```json
@@ -314,13 +338,13 @@ Queued work continues after restart; running work becomes interrupted and requir
 
 The default database is `/data/automation/meta/fusionn-muse.db`, matching the other automation directories (`/Volumes/External/automation/meta/fusionn-muse.db` for `/Volumes/External:/data`). Explicit `queue.db_path` values remain supported. **Path-change safety:** this is a default, not automatic relocation or merging. Before upgrading an installation that omitted `db_path` and used the former `/data/meta` default, explicitly set its existing path or stop Muse and migrate a consistent backup. If both paths contain databases, preserve both histories and resolve identity/path conflicts before switching; simply changing the setting can expose an old or empty database. A database path change requires restarting Muse.
 
-**Upgrade safety:** schema version is now **5**, retaining version-2/3/4 records and adding Attempt action/receipt metadata. Stop Muse before copying SQLite files (including WAL), or use a consistent SQLite backup. Older binaries reject the upgraded database; rollback requires compatible code or restoring the pre-upgrade backup while stopped.
+**Upgrade safety:** schema version is now **6**, retaining version-2/3/4/5 records and adding the Upgrade links (`is_upgrade`, `upgraded_from`, `superseded_by`, `earlier_signatures`, `reuse`) to Jobs. A version-5 database migrates in place and keeps every Job, Attempt, Submission and Artifact claim. Stop Muse before copying SQLite files (including WAL), or use a consistent SQLite backup. Older binaries reject the upgraded database; rollback requires compatible code or restoring the pre-upgrade backup while stopped.
 
 ### Stage recovery safety
 
 - Checkpoint, lane-handoff and final-outcome commits retry without redoing finished external work. A live `persistence_error` identifies blocked storage writes; shutdown interrupts the Attempt for explicit recovery.
 - Recovery checks media identity in recorded and known automation locations. Missing/empty files, directories, symlinks and conflicting output ownership fail explicitly, without automatic model retries or silent retranscription.
-- Canonical paths belong to a Job. Another Media item with the same output name is blocked, not renamed automatically or overwritten. Historical ambiguous ownership also blocks reuse. Deleting a file alone does not release another Job's ownership claim.
+- Canonical paths belong to a Job. Another Media item with the same output name is blocked, not renamed automatically or overwritten, unless its name carries a Video code: then it becomes an Upgrade and takes the earlier outputs over. Historical ambiguous ownership is taken over the same way; a name without a Video code, or an owner whose Attempt is still queued or processing, still blocks. Deleting a file alone does not release another Job's ownership claim.
 - Only a complete Translation becomes a durable Attempt receipt. Resume reuses it when its saved source matches the editable SRT; source edits require a new Translation. Failed Retranslation preserves the completed Job's canonical subtitle and result path, even when its video has been consumed downstream.
 - A strong kill before an external response is durably saved may require another request on recovery. The service does not promise exactly-once ASR/LLM execution or survival of disk loss/corruption. Keep database and media backups; the storage backend must honor synchronization.
 

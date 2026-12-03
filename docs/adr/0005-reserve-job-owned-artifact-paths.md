@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: partially superseded by ADR-0007
 ---
 
 # Reserve Job-owned artifact paths without changing output names

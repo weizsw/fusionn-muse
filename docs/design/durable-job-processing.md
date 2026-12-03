@@ -56,11 +56,27 @@ Stage checkpoint, handoff and terminal-outcome writes retry while the service is
 
 If a filesystem move succeeds but the process stops before its checkpoint commit, Resume reconciles the recorded media path and known `processing`, `failed` and `scraping` locations. Each candidate must match the Media item's identity. Multiple identical copies are acceptable evidence; changed or conflicting copies fail explicitly. Missing files, empty files, directories and symlinks are not valid pipeline artifacts. Recovery never treats a missing persisted Transcription as permission to repeat ASR.
 
-Before writing or reusing canonical media/subtitle paths, reserve their Artifact claims in SQLite. A different Job's claim, an ambiguous legacy owner, or an unowned existing subtitle blocks the operation. Different Media items retain the existing output naming scheme and fail explicitly on a naming conflict, rather than receiving automatic suffixes or overwriting previous results. File movement creates a complete destination without replacement, then removes the source; crashes may leave two copies but must not leave a truncated published destination. Claims establish ownership, not stage completion.
+Before writing or reusing canonical media/subtitle paths, reserve their Artifact claims in SQLite. A conflicting claim, an ambiguous legacy owner, or an unowned existing output resolves as an Upgrade when the output name has a Video code and no owner has an Active Attempt (see [Upgrade](#upgrade)). Otherwise, it blocks the operation. Different Media items keep the existing output naming scheme and never receive automatic suffixes. File movement creates a complete destination without replacement, then removes the source. Crashes may leave two copies, but must not leave a truncated published destination. Claims establish ownership, not stage completion.
 
 A Job that has Sufficient Chinese subtitle coverage completes without Transcription or Translation. An older sidecar subtitle alone does not qualify and is not reused as the persisted Transcription.
 
 A failure before Transcription persistence fails the Job immediately. A Transcription command that succeeds but cannot persist its artifact also fails the Job immediately. A terminal Transcription failure or exhausted Translation failure moves unfinished media from `processing` to `failed`. An intermediate Translation failure leaves media in `processing` for the automatic retry. A failed Retranslation of an already completed Job leaves its delivered media untouched.
+
+## Upgrade
+
+See [ADR 0007](../adr/0007-upgrade-takes-over-earlier-outputs-by-video-code.md). An Upgrade is detected when a new Job claims its output paths and they conflict with another Job's claim, an ambiguous claim, or an unowned existing file. The cleaned output name must contain a Video code. If any conflicting owner has an Active Attempt (queued or processing), or there is no Video code, the conflict still fails the Job.
+
+Takeover runs in one SQLite transaction. It moves every conflicting claim to the new Job, marks each earlier Job as Superseded, and records `upgraded_from` / `superseded_by` on both sides. Superseded Jobs reject every task action and keep their history. A later submission with a Superseded Job's content is a Duplicate submission of that Job and does not replace the upgrade. Takeover is not rolled back if the new Job later fails; repair it with Manual retry.
+
+Reuse, in order:
+
+1. If the earlier published translated subtitle exists, skip Transcription and Translation. Delivery keeps that subtitle.
+2. Otherwise, if the earlier Transcription exists, skip Transcription and translate it.
+3. Otherwise, process fully.
+
+Unowned or ambiguous historical outputs are reused in the same way. If the new media has Sufficient Chinese subtitle coverage, it follows the normal light path, and the earlier translated subtitle is kept as a second track. A sidecar subtitle at the same path replaces it.
+
+During delivery, earlier media at known `staging`, `processing`, `failed` or `scraping` paths is removed only when its content matches the earlier Job's signature. A mismatched file fails the Job instead of being deleted. Unowned historical media is never deleted. The success notification marks the Job as an Upgrade and states what it reused.
 
 ## Persisted Transcriptions
 
@@ -156,7 +172,7 @@ Old queue/jobs/submissions/file views, event history and folder retry routes are
 
 ## Rollout
 
-Submission persistence, Artifact claims and action/receipt metadata migrate the database to schema version 5 while preserving version-2/3/4 Jobs, Attempts and Submissions. Historical recorded paths seed ownership; a path recorded by multiple Jobs becomes ambiguous and blocks reuse rather than choosing an owner. Unowned historical outputs are not silently adopted. Back up the database before upgrading: stop Muse before copying SQLite files, including any WAL, or use a consistent SQLite backup. Version-2/3/4 binaries reject the upgraded database, so rollback requires compatible code or restoring the pre-upgrade backup while stopped; simply switching to the old image is not sufficient. Existing submissions that never reached Muse or failed before historical Job creation cannot be reconstructed from the database and need manual resubmission.
+Submission persistence, Artifact claims and action/receipt metadata migrate the database to schema version 5, and Upgrade links migrate it to schema version 6, while preserving version-2/3/4/5 Jobs, Attempts and Submissions. Historical recorded paths seed ownership; a path recorded by multiple Jobs becomes ambiguous. Ambiguous and unowned historical outputs block reuse unless an Upgrade takes them over. Back up the database before upgrading: stop Muse before copying SQLite files, including any WAL, or use a consistent SQLite backup. Version-2/3/4/5 binaries reject the upgraded database, so rollback requires compatible code or restoring the pre-upgrade backup while stopped; simply switching to the old image is not sufficient. Existing submissions that never reached Muse or failed before historical Job creation cannot be reconstructed from the database and need manual resubmission.
 
 The first SQLite deployment starts with empty Job history and must happen while no work is in flight. Do not infer historical Jobs from existing folders or subtitle outputs.
 

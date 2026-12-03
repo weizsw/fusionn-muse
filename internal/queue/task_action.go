@@ -125,6 +125,10 @@ func (s *store) createTaskAction(ctx context.Context, id string, request TaskAct
 	if err != nil {
 		return Attempt{}, err
 	}
+	// A Superseded Job owns no output and accepts no further Attempts.
+	if job.SupersededBy != "" {
+		return Attempt{}, fmt.Errorf("%w: job %s was superseded by %s", ErrInvalidAction, id, job.SupersededBy)
+	}
 	latest, err := scanAttempt(tx.QueryRowContext(ctx, `SELECT id,job_id,kind,status,retry_index,start_stage,current_stage,failure_stage,error,
 		translation_cache_enabled,settings_snapshot,created_at,started_at,completed_at FROM attempts WHERE job_id=? ORDER BY id DESC LIMIT 1`, id))
 	if err != nil {
@@ -206,7 +210,7 @@ func (s *store) createTaskAction(ctx context.Context, id string, request TaskAct
 		if err != nil {
 			return Attempt{}, err
 		}
-		if err := claimArtifactsTx(ctx, tx, job, paths); err != nil {
+		if err := claimArtifactsTx(ctx, tx, job, paths, false); err != nil {
 			return Attempt{}, err
 		}
 		source := ""
@@ -280,7 +284,9 @@ func safeOutputName(original, name string) bool {
 }
 
 func canRenameJob(job *Job) bool {
-	if job.ContentSignature == "" || job.TranscriptionSource != "" || job.Checkpoint == StageTranscribed || job.Checkpoint == StageTranslated || job.Checkpoint == StageDelivered {
+	// A recorded reuse decision names the artifact it adopted, so renaming would
+	// look for it under the new name and never find it.
+	if job.Reuse != "" || job.ContentSignature == "" || job.TranscriptionSource != "" || job.Checkpoint == StageTranscribed || job.Checkpoint == StageTranslated || job.Checkpoint == StageDelivered {
 		return false
 	}
 	if job.SubtitlePath == "" {

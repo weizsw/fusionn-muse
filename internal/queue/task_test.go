@@ -393,7 +393,7 @@ func TestTaskMetadataMigrationFromVersionFourPreservesHistory(t *testing.T) {
 	}
 	defer q.Close()
 	var version int
-	if err := q.store.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 5 {
+	if err := q.store.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 6 {
 		t.Fatalf("version=%d %v", version, err)
 	}
 	for _, old := range []struct{ kind, id, settings string }{{"job", "old-job", "original configuration"}, {"submission", "old-receipt", "original preparation"}} {

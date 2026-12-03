@@ -216,6 +216,29 @@ func (s *Service) process(ctx context.Context, job *queue.Job, singleStage bool)
 	if err := job.ClaimArtifacts(ctx, paths...); err != nil {
 		return "", err
 	}
+	// An Upgrade reuses the earlier version's finished subtitle work. The kind and
+	// the adopted path are decided once here, immediately after the takeover that
+	// makes the Job an Upgrade, and only read afterwards: a later Attempt never
+	// re-derives them, so a changed language suffix cannot point the Job at a path
+	// that was never adopted. The normal light path is unchanged and keeps the
+	// earlier translated subtitle as a second track.
+	if job.IsUpgrade && !retranslation && !cfg.DryRun && !job.IsLight && job.Reuse == "" {
+		if err := s.recordUpgradeReuse(ctx, job, cfg); err != nil {
+			return "", err
+		}
+	}
+	reuseTranslated := !retranslation && job.Reuse == queue.ReuseTranslatedSubtitle
+	reuseTranscription := !retranslation && job.Reuse == queue.ReuseTranscription
+	if reuseTranslated {
+		if job.TranslatedPath == "" {
+			job.TranslatedPath = s.upgradeTranslatedPath(job, cfg)
+		}
+	}
+	if reuseTranscription {
+		if job.SubtitlePath == "" {
+			job.SubtitlePath = s.upgradeTranscriptionPath(job)
+		}
+	}
 	if singleStage && start == queue.StageDelivering && !cfg.DryRun && !job.IsLight && s.isTranslationReceipt(job, job.TranslatedPath) {
 		input := filepath.Join(filepath.Dir(job.TranslatedPath), "source", filepath.Base(job.SubtitlePath))
 		same, err := fileOperationDone(job.SubtitlePath, input)
@@ -237,6 +260,11 @@ func (s *Service) process(ctx context.Context, job *queue.Job, singleStage bool)
 		stagingPath = filepath.Join(s.folders.Staging, job.FileName)
 		pipelineLog.Info(ctx, "stage_started", "Staging file", zap.String("stage", string(queue.StagePreparing)))
 		t := startStage(ctx, queue.StagePreparing)
+		// An interrupted earlier Job can still hold this staging name; it is moved
+		// aside rather than deleted, and delivery removes it by signature.
+		if err := s.setAsideEarlierMedia(ctx, job, stagingPath); err != nil {
+			return "", s.handleError(ctx, "staging", err)
+		}
 		if err := hardlinkOrCopyOnce(ctx, job.SourcePath, stagingPath); err != nil {
 			return "", s.handleError(ctx, "staging", err)
 		}
@@ -267,6 +295,9 @@ func (s *Service) process(ctx context.Context, job *queue.Job, singleStage bool)
 			job.FileName = cleaned
 		}
 		processingPath = filepath.Join(s.folders.Process, job.FileName)
+		if err := s.setAsideEarlierMedia(ctx, job, processingPath); err != nil {
+			return "", s.handleError(ctx, "read earlier media", err)
+		}
 		pipelineLog.Info(ctx, "stage_started", "Moving to processing", zap.String("stage", string(queue.StageMoving)))
 		t := startStage(ctx, queue.StageMoving)
 		preserveStaging, err = moveToProcessing(ctx, job, stagingPath, processingPath)
@@ -301,18 +332,41 @@ func (s *Service) process(ctx context.Context, job *queue.Job, singleStage bool)
 			if cfg.DryRun || hasChineseSub {
 				return queue.StageDelivering, nil
 			}
+			if reuseTranslated {
+				// The earlier published subtitle is reused as it stands: neither
+				// Transcription nor Translation is due.
+				return queue.StageDelivering, nil
+			}
+			// A reused Transcription still passes through the Transcription stage,
+			// which records its checkpoint without any ASR work.
 			return queue.StageTranscribing, nil
 		}
 	}
 
 	skipSubtitle := cfg.DryRun || hasChineseSub
-	if !skipSubtitle && (stageDue(start, queue.StageTranscribing) || stageDue(start, queue.StageTranslating)) {
+	// A reused Transcription must pass through the Transcription stage once, in the
+	// Transcription lane, to record the durable transcribed checkpoint. Without it,
+	// a Resume would re-enter StageTranscribing and run Translation while holding
+	// the Transcription lane, overlapping another Job's LLM call.
+	replayedTranscription := !skipSubtitle && reuseTranscription && stageDue(start, queue.StageTranscribing)
+	needTranscription := !skipSubtitle && !reuseTranscription && !reuseTranslated && stageDue(start, queue.StageTranscribing)
+	needTranslation := !skipSubtitle && !reuseTranslated && stageDue(start, queue.StageTranslating)
+	if replayedTranscription || needTranscription || needTranslation {
 		transcriber, translator, resolveErr := s.resolveExecutors(cfg)
 		if resolveErr != nil {
 			return "", s.handleError(ctx, string(start), resolveErr)
 		}
 
-		if stageDue(start, queue.StageTranscribing) {
+		if replayedTranscription {
+			if err := s.adoptEarlierTranscription(ctx, job, singleStage); err != nil {
+				return "", s.handleError(ctx, "adopt earlier transcription", err)
+			}
+			if singleStage {
+				return queue.StageTranslating, nil
+			}
+		}
+
+		if needTranscription {
 			job.SubtitlePath = filepath.Join(s.folders.Transcriptions, subtitleOutputName(job.FileName, ".srt", ""))
 			if err := job.BeginStage(ctx, queue.StageTranscribing); err != nil {
 				return "", err
@@ -353,7 +407,7 @@ func (s *Service) process(ctx context.Context, job *queue.Job, singleStage bool)
 			}
 		}
 
-		if stageDue(start, queue.StageTranslating) {
+		if needTranslation {
 			if job.SubtitlePath == "" {
 				return "", s.handleError(ctx, "read persisted transcription", fmt.Errorf("%w: persisted transcription is missing", queue.ErrArtifactUnavailable))
 			}
@@ -409,6 +463,17 @@ func (s *Service) process(ctx context.Context, job *queue.Job, singleStage bool)
 				}
 				job.TranslatedPath = final
 			}
+		} else if reuseTranslated {
+			// The adopted published subtitle is already this Job's output: it stays
+			// in place and is never copied over itself. The recorded path wins, so a
+			// changed language suffix cannot redirect delivery to a file that was
+			// never adopted.
+			if job.TranslatedPath == "" {
+				job.TranslatedPath = s.upgradeTranslatedPath(job, cfg)
+			}
+			if err := validateArtifact(job.TranslatedPath); err != nil {
+				return "", s.handleError(ctx, "read reused translated subtitle", err)
+			}
 		} else {
 			if err := validateArtifact(job.TranslatedPath); err != nil {
 				return "", s.handleError(ctx, "read translated subtitle", err)
@@ -426,6 +491,13 @@ func (s *Service) process(ctx context.Context, job *queue.Job, singleStage bool)
 		if !retranslation || job.Status != queue.StatusCompleted {
 			if err := os.MkdirAll(s.folders.Scraping, 0755); err != nil {
 				return "", s.handleError(ctx, "prepare scraping folder", err)
+			}
+			// The earlier version's media goes only here: after every artifact this
+			// Job needs is validated, and immediately before the new video moves.
+			// Its own files are kept, and a file that is not an earlier version
+			// stops the Job instead of being deleted.
+			if err := s.removeEarlierMedia(ctx, job, processingPath, job.ProcessingPath, job.StagingPath); err != nil {
+				return "", s.handleError(ctx, "read earlier media", err)
 			}
 			pipelineLog.Info(ctx, "stage_started", "Moving video to scraping", zap.String("stage", string(queue.StageDelivering)))
 			t := startStage(ctx, queue.StageDelivering)
@@ -608,6 +680,13 @@ func (s *Service) reconcileMedia(job *queue.Job) (string, error) {
 		if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
 			continue
 		}
+		if job.IsUpgrade && earlierPath(job, path) {
+			// An Upgrade still finds the earlier version, or a leftover link to it, at
+			// a known location. It is not this Job's media, so it is neither selected
+			// nor a conflict here; delivery reports it or removes it after every
+			// required artifact is validated.
+			continue
+		}
 		if err := job.ValidateMedia(path); err != nil {
 			return "", err
 		}
@@ -727,12 +806,18 @@ func (s *Service) notifySuccess(ctx context.Context, job *queue.Job, durations m
 	}
 
 	title := "🎬 Subtitle Ready"
+	if job.IsUpgrade {
+		title = "🎬 Subtitle Ready (Upgrade)"
+	}
 	body := fmt.Sprintf("**%s**\n\nJob ID: %s\nTranscription: %s\nTranslation: %s",
 		job.FileName,
 		job.ID,
 		formatDuration(durations["transcription"]),
 		formatDuration(durations["translation"]),
 	)
+	if job.IsUpgrade {
+		body += fmt.Sprintf("\nUpgrade: reused %s", reuseSummary(job.Reuse, job.IsLight))
+	}
 
 	if err := s.apprise.NotifySuccess(ctx, title, body); err != nil {
 		logger.Component("pipeline").Warn(ctx, "notification_failed", "Success notification could not be sent", zap.Error(err))
