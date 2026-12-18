@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"go.uber.org/zap/zapcore"
+
 	"github.com/fusionn-muse/internal/client/apprise"
 	"github.com/fusionn-muse/internal/config"
 	"github.com/fusionn-muse/internal/mediaintake"
@@ -179,6 +181,20 @@ func TestProcessCopiesSidecarSubtitleForLightJob(t *testing.T) {
 	if fileExists(filepath.Join(folders.Subtitles, "SSNI-083.zh-CN.srt")) {
 		t.Fatal("dummy subtitle was copied to subtitles folder")
 	}
+	scrapingSubtitle := filepath.Join(folders.Scraping, "SSNI-083.zh-CN.ass")
+	gotScraping, err := os.ReadFile(scrapingSubtitle)
+	if err != nil {
+		t.Fatalf("read scraping sidecar: %v", err)
+	}
+	if string(gotScraping) != sidecarContent {
+		t.Fatalf("scraping sidecar content = %q", gotScraping)
+	}
+	if sameFile(t, wantSubtitle, scrapingSubtitle) {
+		t.Fatal("scraping sidecar is hard-linked to subtitles backup; want independent copy")
+	}
+	if fileExists(filepath.Join(folders.Scraping, "SSNI-083.zh-CN.srt")) {
+		t.Fatal("unexpected .srt created in scraping folder for .ass sidecar")
+	}
 }
 
 func TestProcessUsesOCRToSkipHardSubbedVideo(t *testing.T) {
@@ -217,6 +233,9 @@ func TestProcessUsesOCRToSkipHardSubbedVideo(t *testing.T) {
 	}
 	if fileExists(filepath.Join(folders.Subtitles, "SSNI-083.srt")) {
 		t.Fatal("dummy subtitle was copied to subtitles folder")
+	}
+	if fileExists(filepath.Join(folders.Scraping, "SSNI-083.srt")) {
+		t.Fatal("unexpected subtitle created in scraping folder for hard-subbed video")
 	}
 	if len(runner.outputCalls) != 1 || runner.outputCalls[0].name != "python3" {
 		t.Fatalf("output calls = %#v, want one Python OCR call", runner.outputCalls)
@@ -344,6 +363,13 @@ func TestProcessRetranslatesPersistedSourceWithoutTranscribing(t *testing.T) {
 	}
 	if !fileExists(filepath.Join(folders.Scraping, "movie.mp4")) {
 		t.Fatal("failed media was not delivered after successful retranslation")
+	}
+	scrapingSub := filepath.Join(folders.Scraping, "movie.srt")
+	if gotScraping, err := os.ReadFile(scrapingSub); err != nil || string(gotScraping) != "new translation" {
+		t.Fatalf("scraping subtitle = %q, %v", gotScraping, err)
+	}
+	if sameFile(t, final, scrapingSub) {
+		t.Fatal("scraping subtitle is hard-linked to subtitles backup; want independent copy")
 	}
 }
 
@@ -484,7 +510,7 @@ func TestProcessSkipsExecutorResolutionForLightAndDryRunJobs(t *testing.T) {
 		{name: "dry run", dryRun: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			svc, cfgMgr, _, job := newProcessFixture(t, "movie.mp4")
+			svc, cfgMgr, folders, job := newProcessFixture(t, "movie.mp4")
 			job.IsLight = tc.light
 			cfgMgr.Get().DryRun = tc.dryRun
 			svc.resolveExecutors = func(config.Config) (transcriber, subtitleTranslator, error) {
@@ -494,6 +520,9 @@ func TestProcessSkipsExecutorResolutionForLightAndDryRunJobs(t *testing.T) {
 
 			if err := svc.Process(context.Background(), job); err != nil {
 				t.Fatalf("Process returned error: %v", err)
+			}
+			if fileExists(filepath.Join(folders.Scraping, "movie.srt")) {
+				t.Fatalf("unexpected subtitle created in scraping folder for %s job", tc.name)
 			}
 		})
 	}
@@ -705,6 +734,9 @@ func TestProcessDoesNotCreateDummySubtitleForProductionLightJob(t *testing.T) {
 	if fileExists(filepath.Join(folders.Subtitles, "SSNI-083.srt")) {
 		t.Fatal("dummy subtitle exists in subtitles folder")
 	}
+	if fileExists(filepath.Join(folders.Scraping, "SSNI-083.srt")) {
+		t.Fatal("dummy subtitle exists in scraping folder")
+	}
 }
 
 func TestProcessTreatsJobAsLightWhenTorrentNameHasChineseSubtitle(t *testing.T) {
@@ -909,5 +941,155 @@ func TestRecordedPipelineSelectionAfterLegacyRetirement(t *testing.T) {
 				t.Fatal("executor selection started external work")
 			}
 		})
+	}
+}
+
+type logHookSyncer struct {
+	onWrite func(line string)
+}
+
+func (s *logHookSyncer) Write(p []byte) (int, error) {
+	if s.onWrite != nil {
+		s.onWrite(string(p))
+	}
+	return len(p), nil
+}
+
+func (s *logHookSyncer) Sync() error { return nil }
+
+func TestProcessDeliveringCopiesSubtitleToScrapingBeforeVideoMove(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		suffix   string
+		wantName string
+	}{
+		{name: "no_suffix", suffix: "", wantName: "movie.srt"},
+		{name: "language_suffix", suffix: "zh-CN", wantName: "movie.zh-CN.srt"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, cfgMgr, folders, job := newProcessFixture(t, "movie.mp4")
+			cfgMgr.Get().Subtitle.LanguageSuffix = tc.suffix
+			svc.resolveExecutors = func(config.Config) (transcriber, subtitleTranslator, error) {
+				return transcriberFunc(func(_ context.Context, videoPath string) (string, error) {
+						path := strings.TrimSuffix(videoPath, filepath.Ext(videoPath)) + ".srt"
+						return path, os.WriteFile(path, []byte("source subtitle"), 0644)
+					}), subtitleTranslatorFunc(func(_ context.Context, subtitlePath string) (string, error) {
+						path := strings.TrimSuffix(subtitlePath, filepath.Ext(subtitlePath)) + ".zh.srt"
+						return path, os.WriteFile(path, []byte("translated subtitle"), 0644)
+					}), nil
+			}
+
+			scrapingSub := filepath.Join(folders.Scraping, tc.wantName)
+			scrapingVideo := filepath.Join(folders.Scraping, "movie.mp4")
+			observedMoveLog := false
+			subtitleReadyBeforeMove := false
+			videoAbsentBeforeMove := false
+
+			t.Setenv("LOG_LEVEL", "")
+			logger.Configure(logger.Config{Output: &logHookSyncer{onWrite: func(line string) {
+				if strings.Contains(line, "Moving video to scraping") {
+					observedMoveLog = true
+					if data, err := os.ReadFile(scrapingSub); err == nil && string(data) == "translated subtitle" {
+						subtitleReadyBeforeMove = true
+					}
+					videoAbsentBeforeMove = !fileExists(scrapingVideo)
+				}
+			}}})
+			t.Cleanup(func() { logger.Configure(logger.Config{Output: zapcore.AddSync(&stageLogBuffer{})}) })
+
+			if err := svc.Process(context.Background(), job); err != nil {
+				t.Fatalf("Process returned error: %v", err)
+			}
+			if !observedMoveLog {
+				t.Fatal("did not observe Moving video to scraping log event")
+			}
+			if !subtitleReadyBeforeMove {
+				t.Fatalf("scraping subtitle %s was not written before video move", scrapingSub)
+			}
+			if !videoAbsentBeforeMove {
+				t.Fatalf("video %s already existed in scraping when move started", scrapingVideo)
+			}
+
+			subtitlesSub := filepath.Join(folders.Subtitles, tc.wantName)
+			for _, path := range []string{subtitlesSub, scrapingSub} {
+				if got, err := os.ReadFile(path); err != nil || string(got) != "translated subtitle" {
+					t.Fatalf("subtitle at %s = %q, %v", path, got, err)
+				}
+			}
+			if sameFile(t, subtitlesSub, scrapingSub) {
+				t.Fatal("scraping subtitle is hard-linked to subtitles backup; want independent copy")
+			}
+			// Removing the scraping copy (as downstream mdcng does) must leave the backup intact.
+			if err := os.Remove(scrapingSub); err != nil {
+				t.Fatalf("remove scraping subtitle: %v", err)
+			}
+			if got, err := os.ReadFile(subtitlesSub); err != nil || string(got) != "translated subtitle" {
+				t.Fatalf("subtitles backup changed after removing scraping copy: %q, %v", got, err)
+			}
+			if !fileExists(scrapingVideo) {
+				t.Fatal("video was not moved to scraping")
+			}
+		})
+	}
+}
+
+func TestProcessDeliveringStopsBeforeVideoMoveWhenScrapingSubtitleCopyFails(t *testing.T) {
+	svc, _, folders, job := newProcessFixture(t, "movie.mp4")
+	processingVideo := filepath.Join(folders.Process, "movie.mp4")
+	mustWriteTestFile(t, processingVideo, "video")
+	receipt := filepath.Join(folders.Transcriptions, ".translations", job.ID, "1", "translated.srt")
+	mustWriteTestFile(t, receipt, "translated subtitle")
+
+	// Occupy the scraping subtitle path with a directory so atomicCopy fails.
+	if err := os.MkdirAll(filepath.Join(folders.Scraping, "movie.srt"), 0755); err != nil {
+		t.Fatalf("create blocking directory: %v", err)
+	}
+
+	job.StartStage = queue.StageDelivering
+	job.ProcessingPath = processingVideo
+	job.TranslatedPath = receipt
+	job.AttemptID = 1
+
+	err := svc.Process(context.Background(), job)
+	if err == nil || !strings.Contains(err.Error(), "copy subtitle to scraping failed") {
+		t.Fatalf("Process error = %v, want copy subtitle to scraping failure", err)
+	}
+	if !fileExists(filepath.Join(folders.Subtitles, "movie.srt")) {
+		t.Fatal("published subtitle was not written to subtitles folder")
+	}
+	if fileExists(filepath.Join(folders.Scraping, "movie.mp4")) {
+		t.Fatal("video was moved to scraping despite subtitle copy failure")
+	}
+	if !fileExists(processingVideo) {
+		t.Fatal("processing video was removed despite subtitle copy failure")
+	}
+}
+
+func TestProcessCompletedRetranslationDoesNotWriteSubtitleToScraping(t *testing.T) {
+	svc, _, folders, job := newProcessFixture(t, "movie.mp4")
+	job.Status = queue.StatusCompleted
+	job.AttemptKind = queue.AttemptRetranslate
+	job.StartStage = queue.StageTranslating
+	job.AttemptID = 5
+	job.SubtitlePath = filepath.Join(folders.Transcriptions, "movie.srt")
+	mustWriteTestFile(t, job.SubtitlePath, "source subtitle")
+	final := filepath.Join(folders.Subtitles, "movie.srt")
+	mustWriteTestFile(t, final, "old translation")
+
+	svc.resolveExecutors = func(config.Config) (transcriber, subtitleTranslator, error) {
+		return nil, subtitleTranslatorFunc(func(_ context.Context, source string) (string, error) {
+			generated := filepath.Join(filepath.Dir(source), "retranslated.srt")
+			return generated, os.WriteFile(generated, []byte("updated translation"), 0644)
+		}), nil
+	}
+
+	if err := svc.Process(context.Background(), job); err != nil {
+		t.Fatalf("Process returned error: %v", err)
+	}
+	if got, err := os.ReadFile(final); err != nil || string(got) != "updated translation" {
+		t.Fatalf("published translation = %q, %v", got, err)
+	}
+	if fileExists(filepath.Join(folders.Scraping, "movie.srt")) {
+		t.Fatal("completed retranslation left an orphan subtitle in scraping folder")
 	}
 }

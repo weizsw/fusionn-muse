@@ -135,6 +135,13 @@ func TestUpgradeReusesPublishedSubtitleAndReplacesEarlierMedia(t *testing.T) {
 	if got, err := os.ReadFile(filepath.Join(folders.Subtitles, "MIDA-882.srt")); err != nil || string(got) != string(oldSubtitle) {
 		t.Fatalf("delivered subtitle = %q, %v; want the earlier translation", got, err)
 	}
+	scrapingSub := filepath.Join(folders.Scraping, "MIDA-882.srt")
+	if got, err := os.ReadFile(scrapingSub); err != nil || string(got) != string(oldSubtitle) {
+		t.Fatalf("scraping subtitle = %q, %v; want the reused translation", got, err)
+	}
+	if sameFile(t, filepath.Join(folders.Subtitles, "MIDA-882.srt"), scrapingSub) {
+		t.Fatal("scraping subtitle is hard-linked to subtitles backup; want independent copy")
+	}
 	delivered, err := os.ReadFile(filepath.Join(folders.Scraping, "MIDA-882.mp4"))
 	if err != nil || string(delivered) != "better version" {
 		t.Fatalf("scraping media = %q, %v; want the upgrade's media", delivered, err)
@@ -170,6 +177,13 @@ func TestUpgradeAdoptsOrphanPublishedSubtitle(t *testing.T) {
 	}
 	if data, err := os.ReadFile(orphan); err != nil || string(data) != "pre-SQLite subtitle" {
 		t.Fatalf("orphan subtitle = %q, %v; want it kept in place", data, err)
+	}
+	scrapingSub := filepath.Join(folders.Scraping, "SNOS-321.srt")
+	if data, err := os.ReadFile(scrapingSub); err != nil || string(data) != "pre-SQLite subtitle" {
+		t.Fatalf("scraping subtitle = %q, %v; want orphan subtitle copied alongside video", data, err)
+	}
+	if sameFile(t, orphan, scrapingSub) {
+		t.Fatal("scraping subtitle is hard-linked to subtitles backup; want independent copy")
 	}
 	if !fileExists(filepath.Join(folders.Scraping, "SNOS-321.mp4")) {
 		t.Fatal("orphan upgrade was not delivered")
@@ -614,6 +628,9 @@ func TestUpgradeKeepsEarlierMediaWhenReusedSubtitleVanishes(t *testing.T) {
 	if data, err := os.ReadFile(processingPath); err != nil || string(data) != "better version" {
 		t.Fatalf("upgrade media = %q, %v; it must be kept for a retry", data, err)
 	}
+	if fileExists(filepath.Join(folders.Scraping, "MIDA-882.srt")) {
+		t.Fatal("failed upgrade created a subtitle in scraping folder")
+	}
 	if earlier.IsUpgrade {
 		t.Fatal("fixture job must not be an upgrade")
 	}
@@ -793,6 +810,10 @@ func TestUpgradeReusesPublishedSidecarSubtitle(t *testing.T) {
 	if filepath.Ext(published) != ".ass" || !fileExists(published) {
 		t.Fatalf("light delivery recorded %q, want a published .ass subtitle", published)
 	}
+	// Simulate downstream mdcng consuming the first job's scraping sidecar before the upgrade arrives.
+	if err := os.Remove(filepath.Join(folders.Scraping, "MIDA-882.ass")); err != nil {
+		t.Fatalf("remove first scraping sidecar: %v", err)
+	}
 
 	calls.reset()
 	upgrade := newUpgradeJob(t, "sidecar-upgrade", root, "MIDA-882.mp4", "better version")
@@ -810,6 +831,13 @@ func TestUpgradeReusesPublishedSidecarSubtitle(t *testing.T) {
 	}
 	if data, err := os.ReadFile(published); err != nil || !strings.Contains(string(data), "中文字幕") {
 		t.Fatalf("published sidecar = %q, %v; it must be delivered unchanged", data, err)
+	}
+	scrapingSub := filepath.Join(folders.Scraping, "MIDA-882.ass")
+	if data, err := os.ReadFile(scrapingSub); err != nil || !strings.Contains(string(data), "中文字幕") {
+		t.Fatalf("scraping sidecar = %q, %v; want reused .ass copied alongside upgraded video", data, err)
+	}
+	if sameFile(t, published, scrapingSub) {
+		t.Fatal("scraping sidecar is hard-linked to subtitles backup; want independent copy")
 	}
 }
 
@@ -1215,6 +1243,9 @@ func TestUpgradeKeepsAdoptedSubtitleWhenLanguageSuffixChanges(t *testing.T) {
 		t.Fatal("retranslation should not silently re-point an adopted subtitle")
 	}
 	// A retried delivery with current settings still finds the adopted file.
+	if err := os.Remove(filepath.Join(folders.Scraping, "MIDA-882.zh-CN.srt")); err != nil {
+		t.Fatalf("remove earlier scraping subtitle: %v", err)
+	}
 	delivery := *q.GetJob(upgrade.ID)
 	delivery.StartStage = queue.StageDelivering
 	delivery.AttemptKind = queue.AttemptManual
@@ -1226,6 +1257,13 @@ func TestUpgradeKeepsAdoptedSubtitleWhenLanguageSuffixChanges(t *testing.T) {
 	}
 	if fileExists(filepath.Join(folders.Subtitles, "MIDA-882.en.srt")) {
 		t.Fatal("delivery invented a subtitle at the new suffix")
+	}
+	scrapingSub := filepath.Join(folders.Scraping, "MIDA-882.zh-CN.srt")
+	if data, err := os.ReadFile(scrapingSub); err != nil || string(data) != "earlier translated subtitle" {
+		t.Fatalf("scraping subtitle = %q, %v; want adopted subtitle copied to scraping", data, err)
+	}
+	if fileExists(filepath.Join(folders.Scraping, "MIDA-882.en.srt")) {
+		t.Fatal("delivery invented a scraping subtitle at the new suffix")
 	}
 }
 

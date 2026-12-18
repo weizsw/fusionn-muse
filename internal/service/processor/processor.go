@@ -499,6 +499,15 @@ func (s *Service) process(ctx context.Context, job *queue.Job, singleStage bool)
 			if err := s.removeEarlierMedia(ctx, job, processingPath, job.ProcessingPath, job.StagingPath); err != nil {
 				return "", s.handleError(ctx, "read earlier media", err)
 			}
+			// Deliver the sidecar subtitle alongside the video before moving the video
+			// into scraping: downstream mdcng reacts on video arrival and prioritizes
+			// same-directory sidecars over its cached external subtitle index.
+			if !cfg.DryRun && job.TranslatedPath != "" {
+				scrapingSubtitle := filepath.Join(s.folders.Scraping, filepath.Base(job.TranslatedPath))
+				if err := atomicCopy(ctx, job.TranslatedPath, scrapingSubtitle); err != nil {
+					return "", s.handleError(ctx, "copy subtitle to scraping", err)
+				}
+			}
 			pipelineLog.Info(ctx, "stage_started", "Moving video to scraping", zap.String("stage", string(queue.StageDelivering)))
 			t := startStage(ctx, queue.StageDelivering)
 			if err := moveOnce(ctx, processingPath, scrapingPath); err != nil {
@@ -664,7 +673,10 @@ func atomicCopy(ctx context.Context, source, destination string) error {
 	if err := fileops.Copy(ctx, source, tempPath); err != nil {
 		return err
 	}
-	return os.Rename(tempPath, destination)
+	if err := os.Rename(tempPath, destination); err != nil {
+		return err
+	}
+	return fileops.SyncDir(filepath.Dir(destination))
 }
 
 // A crash may leave a completed move ahead of its database update. Check all
